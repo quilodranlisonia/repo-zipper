@@ -1,0 +1,110 @@
+name: Zip Public Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "URL del repositorio público a comprimir"
+        required: true
+        default: "https://github.com/quilodranlisonia/cmake-builder"
+        type: string
+      ref:
+        description: "Rama, etiqueta o commit (opcional; deja vacío para usar la rama por defecto)"
+        required: false
+        default: ""
+        type: string
+      zip_name:
+        description: "Nombre personalizado del zip (opcional; sin o con .zip, por defecto <repo>-<ref>.zip)"
+        required: false
+        default: ""
+        type: string
+      exclude_git:
+        description: "Excluir la carpeta .git del zip"
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  zip-repo:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Preparar y clonar repositorio
+        id: clone
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          URL="${{ inputs.repo_url }}"
+          REF="${{ inputs.ref }}"
+          CLEAN_URL="${URL%.git}"
+          CLEAN_URL="${CLEAN_URL%/}"
+          REPO_NAME="${CLEAN_URL##*/}"
+          REPO_NAME="${REPO_NAME:-repository}"
+
+          ARCHIVE_ROOT="$RUNNER_TEMP/work_${{ github.run_id }}"
+          TARGET_DIR="$ARCHIVE_ROOT/$REPO_NAME"
+          rm -rf "$ARCHIVE_ROOT"
+          mkdir -p "$ARCHIVE_ROOT"
+
+          if [ -z "$REF" ]; then
+            git clone --depth 1 "$URL" "$TARGET_DIR"
+          else
+            git clone --depth 1 --branch "$REF" "$URL" "$TARGET_DIR"
+          fi
+
+          BRANCH_OR_REF="$(git -C "$TARGET_DIR" symbolic-ref --short HEAD 2>/dev/null || git -C "$TARGET_DIR" rev-parse --short HEAD)"
+          SAFE_REF="$(printf '%s' "$BRANCH_OR_REF" | tr '/ ' '--' | tr -cd '[:alnum:]._-')"
+
+          if [ -n "${{ inputs.zip_name }}" ]; then
+            CUSTOM_NAME="${{ inputs.zip_name }}"
+            CUSTOM_NAME="${CUSTOM_NAME%.zip}"
+            SAFE_CUSTOM="$(printf '%s' "$CUSTOM_NAME" | tr '/ ' '--' | tr -cd '[:alnum:]._-')"
+            ZIP_NAME="${SAFE_CUSTOM:-${REPO_NAME}-${SAFE_REF}}.zip"
+          else
+            ZIP_NAME="${REPO_NAME}-${SAFE_REF}.zip"
+          fi
+
+          if [ "${{ inputs.exclude_git }}" = "true" ]; then
+            rm -rf "$TARGET_DIR/.git"
+          fi
+
+          echo "=== Verificando .github en el clon ==="
+          ls -la "$TARGET_DIR"
+          if [ -d "$TARGET_DIR/.github" ]; then
+            find "$TARGET_DIR/.github" -maxdepth 4
+          else
+            echo "AVISO: No existe .github en el commit/rama clonado."
+          fi
+
+          echo "repo_name=$REPO_NAME" >> "$GITHUB_OUTPUT"
+          echo "archive_root=$ARCHIVE_ROOT" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Comprimir en ZIP con subcarpeta del repo
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_NAME="${{ steps.clone.outputs.zip_name }}"
+          OUT_DIR="$RUNNER_TEMP/out_${{ github.run_id }}"
+          OUT_PATH="$OUT_DIR/$ZIP_NAME"
+          mkdir -p "$OUT_DIR"
+
+          (
+            cd "${{ steps.clone.outputs.archive_root }}"
+            zip -r "$OUT_PATH" "${{ steps.clone.outputs.repo_name }}"
+          )
+
+          echo "=== Contenido dentro del ZIP ==="
+          unzip -l "$OUT_PATH" | grep -E '\.github|workflows' || true
+
+          echo "zip_path=$OUT_PATH" >> "$GITHUB_ENV"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      - name: Subir ZIP como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paquete-${{ env.zip_name }}
+          path: ${{ env.zip_path }}
+          retention-days: 14
